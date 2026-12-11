@@ -3,18 +3,43 @@ name: Download LOINC
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   download:
     runs-on: ubuntu-latest
     steps:
-      - name: Download and extract LOINC
+      - uses: actions/checkout@v6
+
+      - name: Download and extract LOINC files
         env:
           LOINC_USERNAME: ${{ secrets.LOINC_USERNAME }}
           LOINC_PASSWORD: ${{ secrets.LOINC_PASSWORD }}
         run: |
           curl --fail --silent --show-error --location \
             --user "$LOINC_USERNAME:$LOINC_PASSWORD" \
-            --output loinc.zip \
+            --output "$RUNNER_TEMP/loinc.zip" \
             https://loinc.regenstrief.org/api/v1/Loinc/Download
 
-          unzip -q loinc.zip -d loinc
+          mkdir -p loinc
+          unzip -C -joq "$RUNNER_TEMP/loinc.zip" \
+            '*LoincTableCore/LoincTableCore.csv' \
+            '*AccessoryFiles/GroupFile/*.csv' \
+            '*AccessoryFiles/PartFile/Part.csv' \
+            '*LoincLicense*.txt' \
+            '*LoincReadMe.txt' \
+            -d loinc
+
+      - name: Commit updated files to the repository
+        run: |
+          git add -- loinc/
+          if git diff --cached --quiet; then
+            echo "LOINC files are already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update LOINC reference files"
+          git push
