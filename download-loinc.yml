@@ -1,0 +1,20 @@
+name: Download LOINC
+
+on:
+  workflow_dispatch:
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and extract LOINC
+        env:
+          LOINC_USERNAME: ${{ secrets.LOINC_USERNAME }}
+          LOINC_PASSWORD: ${{ secrets.LOINC_PASSWORD }}
+        run: |
+          curl --fail --silent --show-error --location \
+            --user "$LOINC_USERNAME:$LOINC_PASSWORD" \
+            --output loinc.zip \
+            https://loinc.regenstrief.org/api/v1/Loinc/Download
+
+          unzip -q loinc.zip -d loinc
