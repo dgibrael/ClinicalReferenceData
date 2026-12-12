@@ -3,7 +3,7 @@ name: Update RxNorm
 on:
   workflow_dispatch:
   schedule:
-    - cron: '20 10 12 * *' # Monthly, on the 10th at 10:19 UTC.
+    - cron: '20 10 12 * *' 
 
 permissions:
   contents: write
