@@ -16,7 +16,6 @@ STRENGTH_FIELDS = (
     "RXN_BOSS_STRENGTH_DENOM_VALUE",
     "RXN_BOSS_STRENGTH_DENOM_UNIT",
 )
-BASIS_FIELDS = {"RXN_BOSS_FROM", "RXN_AI", "RXN_AM"}
 
 
 def records(archive, filename):
@@ -28,18 +27,19 @@ def records(archive, filename):
             yield line.rstrip("\r\n").split("|")
 
 
-def read_names(archive):
-    names = {}
+def read_concepts(archive):
+    product_names = {}
     types = {}
     for row in records(archive, "RXNCONSO.RRF"):
-        cui, language, source, term_type, name, suppress = (
-            row[0], row[1], row[11], row[12], row[14], row[16]
-        )
-        if source == "RXNORM" and language == "ENG" and suppress == "N":
-            if term_type in {"SCD", "SBD", "SCDC", "IN", "PIN"}:
-                names[cui] = name
-                types[cui] = term_type
-    return names, types
+        if row[1] != "ENG" or row[11] != "RXNORM" or row[16] != "N":
+            continue
+        cui, term_type = row[0], row[12]
+        if term_type in PRODUCT_TYPES:
+            product_names[cui] = row[14]
+        elif term_type not in {"SCDC", "IN", "PIN"}:
+            continue
+        types[cui] = term_type
+    return product_names, types
 
 
 def read_links(archive, types):
@@ -51,7 +51,11 @@ def read_links(archive, types):
             continue
         # RXNREL says the second concept has this relationship to the first.
         source, relationship, target = row[4], row[7], row[0]
-        if relationship == "consists_of" and types.get(target) == "SCDC":
+        if (
+            relationship == "consists_of"
+            and types.get(source) in PRODUCT_TYPES
+            and types.get(target) == "SCDC"
+        ):
             components[source].add(target)
         elif relationship in {"has_ingredient", "has_precise_ingredient"} and types.get(source) == "SCDC":
             ingredients[source].add(target)
@@ -59,26 +63,22 @@ def read_links(archive, types):
             bases[source].add(target)
     return components, ingredients, bases
 
-
 def read_attributes(archive, types):
     ndcs = set()
     strengths = defaultdict(set)
-    basis = defaultdict(set)
     for row in records(archive, "RXNSAT.RRF"):
         if row[9] != "RXNORM" or row[11] != "N":
             continue
         cui, attribute, value = row[0], row[8], row[10]
         if types.get(cui) == "SCDC" and attribute in STRENGTH_FIELDS:
             strengths[cui, attribute].add(value)
-        elif types.get(cui) in PRODUCT_TYPES:
-            if attribute == "NDC" and re.fullmatch(r"[0-9]{11}", value):
-                ndcs.add((cui, value))
-            elif attribute in BASIS_FIELDS:
-                match = re.fullmatch(r"\{([0-9]+)\}\s+(\S+)", value)
-                if match:
-                    component, entry = match.groups()
-                    basis[cui, component, attribute].add(entry)
-    return sorted(ndcs), strengths, basis
+        elif (
+            attribute == "NDC"
+            and types.get(cui) in PRODUCT_TYPES
+            and re.fullmatch(r"[0-9]{11}", value)
+        ):
+            ndcs.add((cui, value))
+    return sorted(ndcs), strengths
 
 
 def single(values):
@@ -95,7 +95,7 @@ def base_ingredient(component, ingredients, types, bases):
     return single(candidates)
 
 
-def ingredient_rows(products, names, types, links, strengths, basis):
+def ingredient_rows(products, types, links, strengths):
     components, ingredients, bases = links
     rows = []
     incomplete_products = []
@@ -107,21 +107,18 @@ def ingredient_rows(products, names, types, links, strengths, basis):
             ingredient = base_ingredient(component, ingredients, types, bases)
             if not ingredient:
                 break
-            source = single(basis.get((drug_id, component, "RXN_BOSS_FROM"), ()))
-            boss = ""
-            if source in {"AI", "AM"}:
-                boss = single(basis.get((drug_id, component, f"RXN_{source}"), ()))
+            # Preserve the component's reported strength when mapping to its base ingredient.
             strength = [single(strengths.get((component, field), ())) for field in STRENGTH_FIELDS]
-            drug_rows.append((drug_id, ingredient, names[ingredient], boss, *strength))
+            drug_rows.append((drug_id, ingredient, *strength))
         # Keep the drug and NDCs searchable. A partial ingredient list would look complete.
         if not drug_rows or len(drug_rows) != len(component_ids):
             incomplete_products.append(drug_id)
             continue
         rows.extend(drug_rows)
-        incomplete_strengths += sum(not all(row[3:]) for row in drug_rows)
+        incomplete_strengths += sum(not all(row[2:]) for row in drug_rows)
     if incomplete_products:
         print("Products with unresolved ingredient lists:", ", ".join(incomplete_products))
-    print(f"{incomplete_strengths} ingredient rows have missing strength or basis fields.")
+    print(f"{incomplete_strengths} ingredient rows have missing strength fields.")
     return sorted(rows)
 
 
@@ -135,19 +132,19 @@ def write_csv(path, headers, rows):
 
 def export(zip_path, output):
     with ZipFile(zip_path) as archive:
-        names, types = read_names(archive)
+        product_names, types = read_concepts(archive)
         links = read_links(archive, types)
-        ndcs, strengths, basis = read_attributes(archive, types)
+        ndcs, strengths = read_attributes(archive, types)
     products = sorted(cui for cui, term_type in types.items() if term_type in PRODUCT_TYPES)
-    drugs = [(cui, names[cui]) for cui in products]
-    ingredients = ingredient_rows(products, names, types, links, strengths, basis)
+    drugs = [(cui, product_names[cui]) for cui in products]
+    ingredients = ingredient_rows(products, types, links, strengths)
     if not drugs or not ingredients or not ndcs:
         raise ValueError("Expected products, ingredient mappings, and NDCs in the monthly release.")
     output.mkdir(parents=True, exist_ok=True)
     write_csv(output / "Drugs.csv", ["DrugRxCui", "Name"], drugs)
     write_csv(output / "DrugNdcs.csv", ["DrugRxCui", "Ndc"], ndcs)
     write_csv(output / "DrugIngredients.csv", [
-        "DrugRxCui", "IngredientRxCui", "IngredientName", "BasisOfStrengthRxCui",
+        "DrugRxCui", "IngredientRxCui",
         "Numerator", "NumeratorUnit", "Denominator", "DenominatorUnit",
     ], ingredients)
 
