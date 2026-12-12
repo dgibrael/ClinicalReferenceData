@@ -1,3 +1,67 @@
+"""Export current individual RxNorm drug products from a Prescribable Content ZIP."""
+
+import argparse
+import csv
+import re
+from collections import defaultdict
+from io import TextIOWrapper
+from pathlib import Path, PurePosixPath
+from zipfile import ZipFile
+
+
+PRODUCT_TYPES = {"SCD", "SBD"}
+STRENGTH_FIELDS = (
+    "RXN_BOSS_STRENGTH_NUM_VALUE",
+    "RXN_BOSS_STRENGTH_NUM_UNIT",
+    "RXN_BOSS_STRENGTH_DENOM_VALUE",
+    "RXN_BOSS_STRENGTH_DENOM_UNIT",
+)
+BASIS_FIELDS = {"RXN_BOSS_FROM", "RXN_AI", "RXN_AM"}
+
+
+def records(archive, filename):
+    paths = [p for p in archive.namelist() if PurePosixPath(p).name.upper() == filename]
+    if len(paths) != 1:
+        raise ValueError(f"Expected one {filename} in {archive.filename}, found {len(paths)}")
+    with archive.open(paths[0]) as raw, TextIOWrapper(raw, encoding="utf-8") as stream:
+        for line in stream:
+            yield line.rstrip("\r\n").split("|")
+
+
+def read_names(archive):
+    names = {}
+    types = {}
+    for row in records(archive, "RXNCONSO.RRF"):
+        cui, language, source, term_type, name, suppress = (
+            row[0], row[1], row[11], row[12], row[14], row[16]
+        )
+        if source == "RXNORM" and language == "ENG" and suppress == "N":
+            if term_type in {"SCD", "SBD", "SCDC", "IN", "PIN"}:
+                names[cui] = name
+                types[cui] = term_type
+    return names, types
+
+
+def read_links(archive, types):
+    components = defaultdict(set)
+    ingredients = defaultdict(set)
+    bases = defaultdict(set)
+    for row in records(archive, "RXNREL.RRF"):
+        if row[10] != "RXNORM" or row[14] not in {"", "N"}:
+            continue
+        # RXNREL says the second concept has this relationship to the first.
+        source, relationship, target = row[4], row[7], row[0]
+        if relationship == "consists_of" and types.get(target) == "SCDC":
+            components[source].add(target)
+        elif relationship in {"has_ingredient", "has_precise_ingredient"} and types.get(source) == "SCDC":
+            ingredients[source].add(target)
+        elif relationship == "form_of" and types.get(source) == "PIN" and types.get(target) == "IN":
+            bases[source].add(target)
+    return components, ingredients, bases
+
+
+def read_attributes(archive, types):
+    ndcs = set()
     strengths = defaultdict(set)
     basis = defaultdict(set)
     for row in records(archive, "RXNSAT.RRF"):
