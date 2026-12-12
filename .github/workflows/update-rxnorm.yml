@@ -20,7 +20,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.15'
+      - name: Install pandas
+        run: python -m pip install pandas
       - name: Download the current public RxNorm subset and generate CSVs
         shell: bash
         run: |
@@ -39,7 +44,7 @@ jobs:
           fi
           archive="$RUNNER_TEMP/${url##*/}"
           curl --fail --silent --show-error --location --retry 3 "$url" -o "$archive"
-          python3 scripts/export_rxnorm.py "$archive" rxnorm
+          python scripts/export_rxnorm.py "$archive" rxnorm
 
           jq '{
             source: "National Library of Medicine, RxNorm Current Prescribable Content",
