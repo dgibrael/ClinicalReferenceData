@@ -1,0 +1,65 @@
+name: Update RxNorm
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '19 10 10 * *' # Monthly, on the 10th at 10:19 UTC.
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-rxnorm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download the current public RxNorm subset and generate CSVs
+        shell: bash
+        run: |
+          set -euo pipefail
+          releases='https://uts-ws.nlm.nih.gov/releases?releaseType=rxnorm-prescribable-content-monthly-release'
+          curl --fail --silent --show-error --location --retry 3 "$releases" -o "$RUNNER_TEMP/releases.json"
+          jq -e '
+            [.[] | select(.current == true)]
+            | if length == 1 then .[0] else error("Expected one current monthly release") end
+          ' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/release.json"
+
+          url=$(jq -er '.downloadUrl' "$RUNNER_TEMP/release.json")
+          if [[ ! "$url" =~ ^https://download\.nlm\.nih\.gov/rxnorm/RxNorm_full_prescribe_[0-9]{8}\.zip$ ]]; then
+            echo "Unexpected RxNorm public monthly download URL" >&2
+            exit 1
+          fi
+          archive="$RUNNER_TEMP/${url##*/}"
+          curl --fail --silent --show-error --location --retry 3 "$url" -o "$archive"
+          python3 scripts/export_rxnorm.py "$archive" rxnorm
+
+          jq '{
+            source: "National Library of Medicine, RxNorm Current Prescribable Content",
+            releaseDate,
+            downloadUrl,
+            terms: "https://www.nlm.nih.gov/research/umls/rxnorm/docs/termsofservice.html"
+          }' "$RUNNER_TEMP/release.json" > rxnorm/Release.json
+
+      - name: Commit changed RxNorm data
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add -- rxnorm/
+          if git diff --cached --quiet; then
+            echo "RxNorm files are already current."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          release_date=$(jq -er '.releaseDate' rxnorm/Release.json)
+          git commit -m "Update RxNorm to $release_date"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
