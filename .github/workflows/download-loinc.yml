@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download and extract LOINC files
+      - name: Download and export LOINC files
         env:
           LOINC_USERNAME: ${{ secrets.LOINC_USERNAME }}
           LOINC_PASSWORD: ${{ secrets.LOINC_PASSWORD }}
@@ -24,14 +24,7 @@ jobs:
             --output "$RUNNER_TEMP/loinc.zip" \
             https://loinc.regenstrief.org/api/v1/Loinc/Download
 
-          mkdir -p loinc
-          unzip -C -joq "$RUNNER_TEMP/loinc.zip" \
-            '*LoincTableCore/LoincTableCore.csv' \
-            '*AccessoryFiles/GroupFile/*.csv' \
-            '*AccessoryFiles/PartFile/Part.csv' \
-            '*LoincLicense*.txt' \
-            '*LoincReadMe.txt' \
-            -d loinc
+          python3 scripts/export_loinc.py "$RUNNER_TEMP/loinc.zip" loinc
 
       - name: Commit updated files to the repository
         run: |
