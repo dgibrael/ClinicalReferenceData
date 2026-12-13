@@ -3,7 +3,7 @@ name: Update RxNorm
 on:
   workflow_dispatch:
   schedule:
-    - cron: '20 10 12 * *' 
+    - cron: '20 10 * * *' 
 
 permissions:
   contents: write
@@ -36,6 +36,15 @@ jobs:
           if [[ ! "$url" =~ ^https://download\.nlm\.nih\.gov/rxnorm/RxNorm_full_prescribe_[0-9]{8}\.zip$ ]]; then
             echo "Unexpected RxNorm public monthly download URL" >&2
             exit 1
+          fi
+          release_date=$(jq -er '.releaseDate' "$RUNNER_TEMP/release.json")
+          
+          if [[ -f rxnorm/Release.json ]] &&
+             jq -e --arg date "$release_date" --arg url "$url" \
+               '.releaseDate == $date and .downloadUrl == $url' \
+               rxnorm/Release.json > /dev/null; then
+            echo "RxNorm $release_date is already current."
+            exit 0
           fi
           archive="$RUNNER_TEMP/${url##*/}"
           curl --fail --silent --show-error --location --retry 3 "$url" -o "$archive"
