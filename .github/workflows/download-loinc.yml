@@ -25,9 +25,14 @@ jobs:
           metadata=$(curl -fsS --user "$credentials" "$api")
           version=$(jq -er '.version' <<< "$metadata")
 
-          mkdir -p loinc
+          loinc_csvs_exist() {
+            [[ -s loinc/LoincTableCore.csv &&
+               -s loinc/Group.csv &&
+               -s loinc/GroupLoincTerms.csv &&
+               -s loinc/Part.csv ]]
+          }
           
-          if [[ -f loinc/version.txt && "$(<loinc/version.txt)" == "$version" ]]; then
+          if [[ -f loinc/version.txt ]] && loinc_csvs_exist && [[ "$(<loinc/version.txt)" == "$version" ]]; then
             echo "LOINC $version is already up to date."
             exit 0
           fi
