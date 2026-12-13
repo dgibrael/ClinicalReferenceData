@@ -19,12 +19,23 @@ jobs:
           LOINC_USERNAME: ${{ secrets.LOINC_USERNAME }}
           LOINC_PASSWORD: ${{ secrets.LOINC_PASSWORD }}
         run: |
-          curl --fail --silent --show-error --location \
-            --user "$LOINC_USERNAME:$LOINC_PASSWORD" \
+          api="https://loinc.regenstrief.org/api/v1/Loinc"
+          credentials="$LOINC_USERNAME:$LOINC_PASSWORD"
+
+          metadata=$(curl -fsS --user "$credentials" "$api")
+          version=$(jq -er '.version' <<< "$metadata")
+
+          if [[ -f loinc/version.txt && "$(<loinc/version.txt)" == "$version" ]]; then
+            echo "LOINC $version is already up to date."
+            exit 0
+          fi
+
+          curl -fsSL --user "$credentials" \
             --output "$RUNNER_TEMP/loinc.zip" \
-            https://loinc.regenstrief.org/api/v1/Loinc/Download
+            "$api/Download?version=$version"
 
           python3 scripts/export_loinc.py "$RUNNER_TEMP/loinc.zip" loinc
+          printf '%s\n' "$version" > loinc/version.txt
 
       - name: Commit updated files to the repository
         run: |
