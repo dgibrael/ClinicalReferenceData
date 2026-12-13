@@ -1,7 +1,8 @@
-"""Export the LOINC reference columns used by AutoCAC and preserve the release notices."""
+"""Export AutoCAC's LOINC reference tables, group-name translations, and release notices."""
 
 import argparse
 import csv
+from collections import defaultdict
 from io import TextIOWrapper
 from pathlib import Path, PurePosixPath
 from shutil import copyfileobj
@@ -11,9 +12,17 @@ from zipfile import BadZipFile, ZipFile
 
 TABLES = {
     "LoincTableCore/LoincTableCore.csv": ("LOINC_NUM", "LONG_COMMON_NAME", "STATUS"),
-    "AccessoryFiles/GroupFile/Group.csv": ("GroupId", "Group", "Status"),
     "AccessoryFiles/GroupFile/GroupLoincTerms.csv": ("GroupId", "LoincNumber"),
-    "AccessoryFiles/PartFile/Part.csv": ("PartNumber", "PartTypeName", "PartName", "PartDisplayName"),
+}
+
+PART_TYPES = {"PROPERTY", "TIME", "SYSTEM", "SCALE", "METHOD"}
+PART_COLUMNS = ("PartTypeName", "PartName", "PartDisplayName")
+GROUP_COLUMNS = ("GroupId", "Group", "Status")
+
+# These group labels describe a set of specimens rather than an individual LOINC Part.
+GROUP_ROLLUP_LABELS = {
+    "ANYBldSerPl": "Blood, serum, or plasma",
+    "ANYBldSerPlas": "Blood, serum, or plasma",
 }
 
 # Earlier versions of the workflow extracted all GroupFile CSVs into the output directory.
@@ -47,65 +56,41 @@ def column_indexes(header, columns, filename):
     return indexes
 
 
-def export_table(archive, source_path, columns, destination):
+def table_rows(archive, source_path, columns):
     source = find_member(archive, source_path)
     with archive.open(source) as raw, TextIOWrapper(raw, encoding="utf-8-sig", newline="") as text:
         reader = csv.reader(text, strict=True)
         header = next(reader, [])
-        indexes = column_indexes(header, columns, destination.name)
+        indexes = column_indexes(header, columns, source.filename)
+        has_rows = False
+        for row in reader:
+            if not row:
+                continue
+            if len(row) != len(header):
+                raise ValueError(f"{source.filename}, line {reader.line_num}: unexpected field count.")
+            has_rows = True
+            yield tuple(row[i] for i in indexes)
+        if not has_rows:
+            raise ValueError(f"{source.filename} contains no data rows.")
+
+
+def export_table(archive, source_path, columns, destination):
+    with destination.open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(columns)
         count = 0
-        with destination.open("w", encoding="utf-8", newline="") as output:
-            writer = csv.writer(output)
-            writer.writerow(columns)
-            for row in reader:
-                if not row:
-                    continue
-                if len(row) != len(header):
-                    raise ValueError(f"{source.filename}, line {reader.line_num}: unexpected field count.")
-                writer.writerow(row[i] for i in indexes)
-                count += 1
-    if count == 0:
-        raise ValueError(f"{source.filename} contains no data rows.")
+        for row in table_rows(archive, source_path, columns):
+            writer.writerow(row)
+            count += 1
     print(f"{destination.name}: {count:,} rows")
 
 
-def copy_notice(archive, member, directory):
-    if member.file_size == 0:
-        raise ValueError(f"{member.filename} is empty.")
-    filename = PurePosixPath(member.filename.replace("\\", "/")).name
-    with archive.open(member) as source, (directory / filename).open("wb") as target:
-        copyfileobj(source, target)
-
-
-def export(zip_path, output):
-    csv.field_size_limit(16 * 1024 * 1024)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output.parent) as temp:
-        staged = Path(temp)
-        with ZipFile(zip_path) as archive:
-            copy_notice(archive, find_member(archive, "LoincLicense*.txt"), staged)
-            readme = find_member(archive, "LoincReadMe.txt", required=False)
-            if readme is not None:
-                copy_notice(archive, readme, staged)
-            for source_path, columns in TABLES.items():
-                export_table(archive, source_path, columns, staged / PurePosixPath(source_path).name)
-
-        # A missing license, invalid CSV, or interrupted download leaves the prior export intact.
-        output.mkdir(exist_ok=True)
-        for file in staged.iterdir():
-            file.replace(output / file.name)
-        for old_name in OLD_GROUP_FILES:
-            (output / old_name).unlink(missing_ok=True)
-        if readme is None:
-            (output / "LoincReadMe.txt").unlink(missing_ok=True)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("zip_path", type=Path)
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-    try:
-        export(args.zip_path, args.output)
-    except (BadZipFile, OSError, ValueError, csv.Error) as error:
-        parser.exit(1, f"LOINC export failed: {error}\n")
+def export_part_translations(archive, staged, group_tokens):
+    labels_by_part = defaultdict(set)
+    labels_by_name = defaultdict(set)
+    source_path = "AccessoryFiles/PartFile/Part.csv"
+    for part_type, name, display in table_rows(archive, source_path, PART_COLUMNS):
+        if name not in group_tokens:
+            continue
+        if part_type in PART_TYPES:
+            labels_by_part[part_type, name].add(display)
