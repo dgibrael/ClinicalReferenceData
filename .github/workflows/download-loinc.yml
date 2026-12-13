@@ -25,6 +25,8 @@ jobs:
           metadata=$(curl -fsS --user "$credentials" "$api")
           version=$(jq -er '.version' <<< "$metadata")
 
+          mkdir -p loinc
+          
           if [[ -f loinc/version.txt && "$(<loinc/version.txt)" == "$version" ]]; then
             echo "LOINC $version is already up to date."
             exit 0
