@@ -28,18 +28,18 @@ def records(archive, filename):
 
 
 def read_concepts(archive):
-    product_names = {}
+    names = {}
     types = {}
     for row in records(archive, "RXNCONSO.RRF"):
         if row[1] != "ENG" or row[11] != "RXNORM" or row[16] != "N":
             continue
         cui, term_type = row[0], row[12]
-        if term_type in PRODUCT_TYPES:
-            product_names[cui] = row[14]
-        elif term_type not in {"SCDC", "IN", "PIN"}:
+        if term_type in PRODUCT_TYPES or term_type == "IN":
+            names[cui] = row[14]
+        elif term_type not in {"SCDC", "PIN"}:
             continue
         types[cui] = term_type
-    return product_names, types
+    return names, types
 
 
 def read_links(archive, types):
@@ -62,6 +62,7 @@ def read_links(archive, types):
         elif relationship == "form_of" and types.get(source) == "PIN" and types.get(target) == "IN":
             bases[source].add(target)
     return components, ingredients, bases
+
 
 def read_attributes(archive, types):
     ndcs = set()
@@ -95,7 +96,7 @@ def base_ingredient(component, ingredients, types, bases):
     return single(candidates)
 
 
-def ingredient_rows(products, types, links, strengths):
+def ingredient_rows(products, names, types, links, strengths):
     components, ingredients, bases = links
     rows = []
     incomplete_products = []
@@ -109,13 +110,13 @@ def ingredient_rows(products, types, links, strengths):
                 break
             # Preserve the component's reported strength when mapping to its base ingredient.
             strength = [single(strengths.get((component, field), ())) for field in STRENGTH_FIELDS]
-            drug_rows.append((drug_id, ingredient, *strength))
+            drug_rows.append((drug_id, ingredient, names[ingredient], *strength))
         # Keep the drug and NDCs searchable. A partial ingredient list would look complete.
         if not drug_rows or len(drug_rows) != len(component_ids):
             incomplete_products.append(drug_id)
             continue
         rows.extend(drug_rows)
-        incomplete_strengths += sum(not all(row[2:]) for row in drug_rows)
+        incomplete_strengths += sum(not all(row[3:]) for row in drug_rows)
     if incomplete_products:
         print("Products with unresolved ingredient lists:", ", ".join(incomplete_products))
     print(f"{incomplete_strengths} ingredient rows have missing strength fields.")
@@ -132,19 +133,19 @@ def write_csv(path, headers, rows):
 
 def export(zip_path, output):
     with ZipFile(zip_path) as archive:
-        product_names, types = read_concepts(archive)
+        names, types = read_concepts(archive)
         links = read_links(archive, types)
         ndcs, strengths = read_attributes(archive, types)
     products = sorted(cui for cui, term_type in types.items() if term_type in PRODUCT_TYPES)
-    drugs = [(cui, product_names[cui]) for cui in products]
-    ingredients = ingredient_rows(products, types, links, strengths)
+    drugs = [(cui, names[cui]) for cui in products]
+    ingredients = ingredient_rows(products, names, types, links, strengths)
     if not drugs or not ingredients or not ndcs:
         raise ValueError("Expected products, ingredient mappings, and NDCs in the monthly release.")
     output.mkdir(parents=True, exist_ok=True)
     write_csv(output / "Drugs.csv", ["DrugRxCui", "Name"], drugs)
     write_csv(output / "DrugNdcs.csv", ["DrugRxCui", "Ndc"], ndcs)
     write_csv(output / "DrugIngredients.csv", [
-        "DrugRxCui", "IngredientRxCui",
+        "DrugRxCui", "IngredientRxCui", "IngredientName",
         "Numerator", "NumeratorUnit", "Denominator", "DenominatorUnit",
     ], ingredients)
 
