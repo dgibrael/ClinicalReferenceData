@@ -34,18 +34,16 @@ def read_concepts(archive):
         if row[1] != "ENG" or row[11] != "RXNORM" or row[16] != "N":
             continue
         cui, term_type = row[0], row[12]
-        if term_type in PRODUCT_TYPES or term_type == "IN":
+        if term_type in PRODUCT_TYPES or term_type in {"IN", "PIN"}:
             names[cui] = row[14]
-        elif term_type not in {"SCDC", "PIN"}:
+        elif term_type != "SCDC":
             continue
         types[cui] = term_type
     return names, types
 
 
-def read_links(archive, types):
+def read_components(archive, types):
     components = defaultdict(set)
-    ingredients = defaultdict(set)
-    bases = defaultdict(set)
     for row in records(archive, "RXNREL.RRF"):
         if row[10] != "RXNORM" or row[14] not in {"", "N"}:
             continue
@@ -57,47 +55,36 @@ def read_links(archive, types):
             and types.get(target) == "SCDC"
         ):
             components[source].add(target)
-        elif relationship in {"has_ingredient", "has_precise_ingredient"} and types.get(source) == "SCDC":
-            ingredients[source].add(target)
-        elif relationship == "form_of" and types.get(source) == "PIN" and types.get(target) == "IN":
-            bases[source].add(target)
-    return components, ingredients, bases
+    return components
 
 
 def read_attributes(archive, types):
     ndcs = set()
     strengths = defaultdict(set)
+    active_ingredients = defaultdict(set)
     for row in records(archive, "RXNSAT.RRF"):
         if row[9] != "RXNORM" or row[11] != "N":
             continue
         cui, attribute, value = row[0], row[8], row[10]
         if types.get(cui) == "SCDC" and attribute in STRENGTH_FIELDS:
             strengths[cui, attribute].add(value)
-        elif (
-            attribute == "NDC"
-            and types.get(cui) in PRODUCT_TYPES
-            and re.fullmatch(r"[0-9]{11}", value)
-        ):
-            ndcs.add((cui, value))
-    return sorted(ndcs), strengths
+        elif types.get(cui) in PRODUCT_TYPES:
+            if attribute == "NDC" and re.fullmatch(r"[0-9]{11}", value):
+                ndcs.add((cui, value))
+            elif attribute == "RXN_AI":
+                # Each product identifies its active ingredient as "{SCDC RxCUI} ingredientRxCUI".
+                match = re.fullmatch(r"\{([0-9]+)\}\s+(\S+)", value.strip())
+                if match:
+                    component, ingredient = match.groups()
+                    active_ingredients[cui, component].add(ingredient)
+    return sorted(ndcs), strengths, active_ingredients
 
 
 def single(values):
     return next(iter(values)) if len(values) == 1 else ""
 
 
-def base_ingredient(component, ingredients, types, bases):
-    candidates = set()
-    for ingredient in ingredients.get(component, ()):
-        if types.get(ingredient) == "IN":
-            candidates.add(ingredient)
-        else:
-            candidates.update(bases.get(ingredient, ()))
-    return single(candidates)
-
-
-def ingredient_rows(products, names, types, links, strengths):
-    components, ingredients, bases = links
+def ingredient_rows(products, names, types, components, strengths, active_ingredients):
     rows = []
     incomplete_products = []
     incomplete_strengths = 0
@@ -105,10 +92,10 @@ def ingredient_rows(products, names, types, links, strengths):
         component_ids = components.get(drug_id, ())
         drug_rows = []
         for component in sorted(component_ids):
-            ingredient = base_ingredient(component, ingredients, types, bases)
-            if not ingredient:
+            ingredient = single(active_ingredients.get((drug_id, component), ()))
+            if types.get(ingredient) not in {"IN", "PIN"}:
                 break
-            # Preserve the component's reported strength when mapping to its base ingredient.
+            # Use the labeled strength, which RxNorm can express on a different substance basis.
             strength = [single(strengths.get((component, field), ())) for field in STRENGTH_FIELDS]
             drug_rows.append((drug_id, ingredient, names[ingredient], *strength))
         # Keep the drug and NDCs searchable. A partial ingredient list would look complete.
@@ -134,11 +121,11 @@ def write_csv(path, headers, rows):
 def export(zip_path, output):
     with ZipFile(zip_path) as archive:
         names, types = read_concepts(archive)
-        links = read_links(archive, types)
-        ndcs, strengths = read_attributes(archive, types)
+        components = read_components(archive, types)
+        ndcs, strengths, active_ingredients = read_attributes(archive, types)
     products = sorted(cui for cui, term_type in types.items() if term_type in PRODUCT_TYPES)
     drugs = [(cui, names[cui]) for cui in products]
-    ingredients = ingredient_rows(products, names, types, links, strengths)
+    ingredients = ingredient_rows(products, names, types, components, strengths, active_ingredients)
     if not drugs or not ingredients or not ndcs:
         raise ValueError("Expected products, ingredient mappings, and NDCs in the monthly release.")
     output.mkdir(parents=True, exist_ok=True)
