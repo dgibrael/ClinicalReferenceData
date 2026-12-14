@@ -10,10 +10,9 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
 
-TABLES = {
-    "LoincTableCore/LoincTableCore.csv": ("LOINC_NUM", "LONG_COMMON_NAME", "STATUS"),
-    "AccessoryFiles/GroupFile/GroupLoincTerms.csv": ("GroupId", "LoincNumber"),
-}
+TERM_COLUMNS = ("LOINC_NUM", "LONG_COMMON_NAME", "STATUS")
+FILTER_COLUMNS = ("CLASSTYPE", "CLASS", "PanelType", "PROPERTY", "SCALE_TYP", "FORMULA", "SURVEY_QUEST_TEXT")
+MEMBERSHIP_COLUMNS = ("GroupId", "LoincNumber")
 
 PART_TYPES = {"PROPERTY", "TIME", "SYSTEM", "SCALE", "METHOD"}
 PART_COLUMNS = ("PartTypeName", "PartName", "PartDisplayName")
@@ -74,15 +73,50 @@ def table_rows(archive, source_path, columns):
             raise ValueError(f"{source.filename} contains no data rows.")
 
 
-def export_table(archive, source_path, columns, destination):
-    with destination.open("w", encoding="utf-8", newline="") as output:
+def is_excluded_term(name, class_type, term_class, panel_type, prop, scale, formula, question):
+    class_type = class_type.strip()
+    term_class = term_class.strip().upper()
+    if class_type == "3" or term_class == "CLIN.VET":
+        return True
+    if class_type != "4" or not question.strip():
+        return False
+    if panel_type.strip() or term_class.startswith("PANEL."):
+        return False
+    # Some instrument results use a quantitative property other than Score.
+    if scale.strip().casefold() == "qn" or formula.strip():
+        return False
+    return "score" not in prop.casefold() and "score" not in name.casefold()
+
+
+def export_terms(archive, staged):
+    retained_codes = set()
+    excluded = 0
+    source = "LoincTable/Loinc.csv"
+    source_columns = TERM_COLUMNS + FILTER_COLUMNS
+    with (staged / "LoincTableCore.csv").open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
-        writer.writerow(columns)
+        writer.writerow(TERM_COLUMNS)
+        for code, name, status, *fields in table_rows(archive, source, source_columns):
+            if is_excluded_term(name, *fields):
+                excluded += 1
+                continue
+            writer.writerow((code, name, status))
+            retained_codes.add(code.strip())
+    print(f"LoincTableCore.csv: {len(retained_codes):,} codes retained, {excluded:,} terms excluded")
+    return retained_codes
+
+
+def export_memberships(archive, staged, retained_codes):
+    source = "AccessoryFiles/GroupFile/GroupLoincTerms.csv"
+    with (staged / "GroupLoincTerms.csv").open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(MEMBERSHIP_COLUMNS)
         count = 0
-        for row in table_rows(archive, source_path, columns):
-            writer.writerow(row)
-            count += 1
-    print(f"{destination.name}: {count:,} rows")
+        for group_id, code in table_rows(archive, source, MEMBERSHIP_COLUMNS):
+            if code.strip() in retained_codes:
+                writer.writerow((group_id, code))
+                count += 1
+    print(f"GroupLoincTerms.csv: {count:,} rows")
 
 
 def export_part_translations(archive, staged, group_tokens):
@@ -150,8 +184,8 @@ def export(zip_path, output):
             readme = find_member(archive, "LoincReadMe.txt", required=False)
             if readme is not None:
                 copy_notice(archive, readme, staged)
-            for source_path, columns in TABLES.items():
-                export_table(archive, source_path, columns, staged / PurePosixPath(source_path).name)
+            retained_codes = export_terms(archive, staged)
+            export_memberships(archive, staged, retained_codes)
             export_groups(archive, staged)
 
         # A missing license, invalid CSV, or interrupted download leaves the prior export intact.
