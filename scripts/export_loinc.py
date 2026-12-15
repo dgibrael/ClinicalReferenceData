@@ -1,8 +1,7 @@
-"""Export AutoCAC's LOINC reference tables, group-name translations, and release notices."""
+"""Export AutoCAC's LOINC terms, their primary component Parts, and release notices."""
 
 import argparse
 import csv
-from collections import defaultdict
 from io import TextIOWrapper
 from pathlib import Path, PurePosixPath
 from shutil import copyfileobj
@@ -12,20 +11,11 @@ from zipfile import BadZipFile, ZipFile
 
 TERM_COLUMNS = ("LOINC_NUM", "LONG_COMMON_NAME", "STATUS")
 FILTER_COLUMNS = ("CLASSTYPE", "CLASS", "PanelType", "PROPERTY", "SCALE_TYP", "FORMULA", "SURVEY_QUEST_TEXT")
-MEMBERSHIP_COLUMNS = ("GroupId", "LoincNumber")
-
-PART_TYPES = {"PROPERTY", "TIME", "SYSTEM", "SCALE", "METHOD"}
-PART_COLUMNS = ("PartTypeName", "PartName", "PartDisplayName")
-GROUP_COLUMNS = ("GroupId", "Group", "Status")
-
-# These group labels describe a set of specimens rather than an individual LOINC Part.
-GROUP_ROLLUP_LABELS = {
-    "ANYBldSerPl": "Blood, serum, or plasma",
-    "ANYBldSerPlas": "Blood, serum, or plasma",
-}
-
-# Earlier versions of the workflow extracted all GroupFile CSVs into the output directory.
-OLD_GROUP_FILES = ("GroupAttributes.csv", "ParentGroup.csv", "ParentGroupAttributes.csv")
+LINK_COLUMNS = ("LoincNumber", "PartNumber", "PartName", "PartTypeName", "LinkTypeName")
+OBSOLETE_FILES = (
+    "Group.csv", "GroupLoincTerms.csv", "Part.csv",
+    "GroupAttributes.csv", "ParentGroup.csv", "ParentGroupAttributes.csv",
+)
 
 
 def find_member(archive, pattern, *, required=True):
@@ -42,13 +32,10 @@ def find_member(archive, pattern, *, required=True):
 
 
 def column_indexes(header, columns, filename):
-    # The membership file's LOINC number is distinct from the group's archetype.
-    aliases = {"Group": ("GroupName",), "LoincNumber": ("LOINC_NUM", "LoincCode", "Loinc")}
     normalized = [field.strip().casefold() for field in header]
     indexes = []
     for column in columns:
-        accepted = {name.casefold() for name in (column, *aliases.get(column, ()))}
-        matches = [i for i, name in enumerate(normalized) if name in accepted]
+        matches = [i for i, name in enumerate(normalized) if name == column.casefold()]
         if len(matches) != 1:
             raise ValueError(f"{filename}: expected one '{column}' column. Found headers: {header}")
         indexes.append(matches[0])
@@ -97,73 +84,45 @@ def export_terms(archive, staged):
         writer = csv.writer(output)
         writer.writerow(TERM_COLUMNS)
         for code, name, status, *fields in table_rows(archive, source, source_columns):
-            if is_excluded_term(name, *fields):
+            code = code.strip()
+            if not code or not name.strip() or is_excluded_term(name, *fields):
                 excluded += 1
                 continue
             writer.writerow((code, name, status))
-            retained_codes.add(code.strip())
+            retained_codes.add(code)
     print(f"LoincTableCore.csv: {len(retained_codes):,} codes retained, {excluded:,} terms excluded")
     return retained_codes
 
 
-def export_memberships(archive, staged, retained_codes):
-    source = "AccessoryFiles/GroupFile/GroupLoincTerms.csv"
-    with (staged / "GroupLoincTerms.csv").open("w", encoding="utf-8", newline="") as output:
-        writer = csv.writer(output)
-        writer.writerow(MEMBERSHIP_COLUMNS)
-        count = 0
-        for group_id, code in table_rows(archive, source, MEMBERSHIP_COLUMNS):
-            if code.strip() in retained_codes:
-                writer.writerow((group_id, code))
-                count += 1
-    print(f"GroupLoincTerms.csv: {count:,} rows")
-
-
-def export_part_translations(archive, staged, group_tokens):
-    labels_by_part = defaultdict(set)
-    labels_by_name = defaultdict(set)
-    source_path = "AccessoryFiles/PartFile/Part.csv"
-    for part_type, name, display in table_rows(archive, source_path, PART_COLUMNS):
-        if name not in group_tokens:
+def export_components(archive, staged, retained_codes):
+    source = "AccessoryFiles/PartFile/LoincPartLink_Primary.csv"
+    components = {}
+    for code, number, name, part_type, link_type in table_rows(archive, source, LINK_COLUMNS):
+        code = code.strip()
+        if (code not in retained_codes
+                or part_type.strip().upper() != "COMPONENT"
+                or link_type.strip().casefold() != "primary"):
             continue
-        if part_type in PART_TYPES:
-            labels_by_part[part_type, name].add(display)
-            labels_by_name[name].add(display if display.strip() else name)
+        part = (number.strip(), name.strip())
+        if not all(part):
+            continue
+        if code in components and components[code] != part:
+            # A conflicting link cannot identify one component for the lookup.
+            components[code] = None
         else:
-            # An untyped group token could be a component that must stay as written.
-            labels_by_name[name].add(name)
+            components[code] = part
 
     count = 0
-    with (staged / "Part.csv").open("w", encoding="utf-8", newline="") as output:
+    with (staged / "LoincTermComponent.csv").open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
-        writer.writerow(PART_COLUMNS)
-        for (part_type, name), labels in sorted(labels_by_part.items()):
-            if len(labels) != 1:
-                continue
-            (display,) = labels
-            if display.strip() and display != name:
-                writer.writerow((part_type, name, display))
+        writer.writerow(("LoincCode", "ComponentPartNumber", "ComponentName"))
+        for code, part in sorted(components.items()):
+            if part is not None:
+                writer.writerow((code, *part))
                 count += 1
-    print(f"Part.csv: {count:,} translations")
-    # Group names don't specify an axis for every token. Expand only agreed labels.
-    return {name: next(iter(labels)) for name, labels in labels_by_name.items() if len(labels) == 1}
-
-
-def export_groups(archive, staged):
-    groups = list(table_rows(archive, "AccessoryFiles/GroupFile/Group.csv", GROUP_COLUMNS))
-    group_tokens = {token.strip() for _, name, _ in groups for token in name.split("|")}
-    group_tokens.discard("")
-    labels = export_part_translations(archive, staged, group_tokens)
-    labels.update(GROUP_ROLLUP_LABELS)
-
-    with (staged / "Group.csv").open("w", encoding="utf-8", newline="") as output:
-        writer = csv.writer(output)
-        writer.writerow((*GROUP_COLUMNS, "DisplayName"))
-        for group_id, name, status in groups:
-            tokens = (token.strip() for token in name.split("|"))
-            display_name = " · ".join(labels.get(token, token) for token in tokens)
-            writer.writerow((group_id, name, status, display_name))
-    print(f"Group.csv: {len(groups):,} rows")
+    if not count:
+        raise ValueError("No retained terms have a usable primary COMPONENT link.")
+    print(f"LoincTermComponent.csv: {count:,} mapped, {len(retained_codes) - count:,} unmapped")
 
 
 def copy_notice(archive, member, directory):
@@ -185,14 +144,13 @@ def export(zip_path, output):
             if readme is not None:
                 copy_notice(archive, readme, staged)
             retained_codes = export_terms(archive, staged)
-            export_memberships(archive, staged, retained_codes)
-            export_groups(archive, staged)
+            export_components(archive, staged, retained_codes)
 
         # A missing license, invalid CSV, or interrupted download leaves the prior export intact.
         output.mkdir(exist_ok=True)
         for file in staged.iterdir():
             file.replace(output / file.name)
-        for old_name in OLD_GROUP_FILES:
+        for old_name in OBSOLETE_FILES:
             (output / old_name).unlink(missing_ok=True)
         if readme is None:
             (output / "LoincReadMe.txt").unlink(missing_ok=True)
